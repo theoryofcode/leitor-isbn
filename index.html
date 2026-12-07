@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Leitor ISBN Rápido</title>
+    <!-- Versão travada da biblioteca para evitar quebras futuras -->
+    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" type="text/javascript"></script>
+    <style>
+        body {
+            font-family: Tahoma, Arial, sans-serif;
+            background-color: #f4f4f4;
+            color: #111;
+            margin: 0;
+            padding: 15px;
+        }
+        .container {
+            max-width: 600px;
+            margin: 0 auto;
+            background: #fff;
+            border: 2px solid #333;
+            padding: 15px;
+        }
+        h2 {
+            margin-top: 0;
+            font-size: 18px;
+            border-bottom: 1px solid #ccc;
+            padding-bottom: 8px;
+        }
+        #reader {
+            width: 100%;
+            margin-bottom: 12px;
+            border: 1px solid #999;
+            background: #000;
+            min-height: 200px;
+        }
+        .controles {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 12px;
+            flex-wrap: wrap;
+        }
+        input[type="text"] {
+            flex: 1;
+            padding: 8px;
+            border: 1px solid #666;
+            font-size: 14px;
+        }
+        button {
+            padding: 8px 14px;
+            background: #222;
+            color: #fff;
+            border: none;
+            cursor: pointer;
+            font-weight: bold;
+            font-size: 13px;
+        }
+        button:hover:not(:disabled) { background: #444; }
+        button:disabled {
+            background: #999;
+            cursor: not-allowed;
+        }
+        button.btn-export { background: #005a32; }
+        button.btn-danger { background: #8b1e1e; }
+        #status {
+            font-size: 12px;
+            font-weight: bold;
+            margin-bottom: 10px;
+            color: #333;
+            min-height: 18px;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+            margin-top: 10px;
+        }
+        th, td {
+            border: 1px solid #999;
+            padding: 6px;
+            text-align: left;
+        }
+        th { background: #e0e0e0; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>Leitor de Código de Barras (ISBN)</h2>
+
+    <!-- Área da Câmera -->
+    <div id="reader"></div>
+
+    <div class="controles">
+        <button type="button" id="btnLigar" onclick="iniciarCamera()">Ligar Câmera</button>
+        <button type="button" id="btnParar" onclick="pararCamera()" disabled>Parar Câmera</button>
+    </div>
+
+    <!-- Entrada Manual -->
+    <div class="controles">
+        <input type="text" id="isbnManual" placeholder="Ou digite o ISBN (10 ou 13 dígitos)...">
+        <button type="button" onclick="processarISBN(document.getElementById('isbnManual').value)">Buscar</button>
+    </div>
+
+    <div id="status">Aguardando leitura...</div>
+
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 15px; flex-wrap: wrap; gap: 8px;">
+        <strong>Livros Salvos (<span id="contador">0</span>)</strong>
+        <div style="display: flex; gap: 6px;">
+            <button type="button" class="btn-danger" onclick="limparLista()">Limpar Tudo</button>
+            <button type="button" class="btn-export" onclick="exportarCSV()">Baixar Planilha (.CSV)</button>
+        </div>
+    </div>
+
+    <table>
+        <thead>
+            <tr>
+                <th>Nº</th>
+                <th>ISBN</th>
+                <th>Título</th>
+                <th>Autor(es)</th>
+            </tr>
+        </thead>
+        <tbody id="listaLivros"></tbody>
+    </table>
+</div>
+
+<script>
+    const CHAVE_STORAGE = "bibliovault_livros_lidos_v1";
+    let html5QrCode = null;
+    let cameraAtiva = false;
+    let livrosCatalogados = [];
+    let ultimoCodigoLido = "";
+    let bloqueioLeitura = false;
+
+    // Carrega dados salvos no aparelho ao abrir a página
+    window.addEventListener('DOMContentLoaded', () => {
+        const salvos = localStorage.getItem(CHAVE_STORAGE);
+        if (salvos) {
+            try {
+                livrosCatalogados = JSON.parse(salvos);
+                renderizarTabela();
+            } catch (e) {
+                livrosCatalogados = [];
+            }
+        }
+    });
+
+    function salvarNoAparelho() {
+        localStorage.setItem(CHAVE_STORAGE, JSON.stringify(livrosCatalogados));
+    }
+
+    // Valida se é ISBN-13 (978/979) ou ISBN-10
+    function ehISBNValido(codigo) {
+        if (codigo.length === 13 && (codigo.startsWith("978") || codigo.startsWith("979"))) {
+            return true;
+        }
+        if (codigo.length === 10) {
+            return true;
+        }
+        return false;
+    }
+
+    // 1. Iniciar Câmera com bloqueio de duplo clique e caixa 300x150
+    function iniciarCamera() {
+        if (cameraAtiva) return;
+
+        const btnLigar = document.getElementById('btnLigar');
+        const btnParar = document.getElementById('btnParar');
+        btnLigar.disabled = true;
+        document.getElementById('status').textContent = "Iniciando câmera...";
+
+        html5QrCode = new Html5Qrcode("reader");
+        
+        const config = { 
+            fps: 10, 
+            qrbox: { width: 300, height: 150 },
+            formatsToSupport: [ Html5QrcodeSupportedFormats.EAN_13, Html5QrcodeSupportedFormats.EAN_8 ]
+        };
+
+        html5QrCode.start(
+            { facingMode: "environment" }, 
+            config, 
+            (decodedText) => {
+                const limpo = decodedText.replace(/[^0-9X]/gi, '').trim();
+
+                // Ignora códigos de barras que não são de livros (ex: produtos de mercado)
+                if (!ehISBNValido(limpo)) {
+                    document.getElementById('status').textContent = `Código ignorado (${limpo}): não é um ISBN válido.`;
+                    return;
+                }
+
+                if (bloqueioLeitura || limpo === ultimoCodigoLido) return;
+                
+                bloqueioLeitura = true;
+                ultimoCodigoLido = limpo;
+                processarISBN(limpo);
+
+                setTimeout(() => { bloqueioLeitura = false; }, 2500);
+            },
+            () => {}
+        ).then(() => {
+            cameraAtiva = true;
+            btnParar.disabled = false;
+            document.getElementById('status').textContent = "Aponte a câmera para o código de barras do livro.";
+        }).catch((err) => {
+            cameraAtiva = false;
+            btnLigar.disabled = false;
+            document.getElementById('status').textContent = "Erro ao abrir câmera (verifique HTTPS/permissão): " + err;
+        });
+    }
+
+    function pararCamera() {
+        if (!html5QrCode || !cameraAtiva) return;
+
+        html5QrCode.stop().then(() => {
+            cameraAtiva = false;
+            document.getElementById('btnLigar').disabled = false;
+            document.getElementById('btnParar').disabled = true;
+            document.getElementById('status').textContent = "Câmera desligada.";
+        }).catch((err) => {
+            document.getElementById('status').textContent = "Erro ao parar câmera: " + err;
+        });
+    }
+
+    // 2. Buscar dados na BrasilAPI / Google Books
+    async function processarISBN(isbnRaw) {
+        const isbn = isbnRaw.replace(/[^0-9X]/gi, '').trim();
+        if (!isbn) return;
+
+        const statusEl = document.getElementById('status');
+
+        if (!ehISBNValido(isbn)) {
+            statusEl.textContent = `Aviso: "${isbn}" não começa com 978/979 (ISBN-13) nem tem 10 dígitos (ISBN-10).`;
+            return;
+        }
+
+        statusEl.textContent = `Buscando ISBN ${isbn}...`;
+
+        let titulo = "Não encontrado";
+        let autor = "Desconhecido";
+
+        try {
+            const respBrasil = await fetch(`https://brasilapi.com.br/api/isbn/v1/${isbn}`);
+            if (respBrasil.ok) {
+                const dados = await respBrasil.json();
+                titulo = dados.title || titulo;
+                autor = (dados.authors && dados.authors.length > 0) ? dados.authors.join(", ") : autor;
+            } else {
+                const respGoogle = await fetch(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}`);
+                const dadosG = await respGoogle.json();
+                if (dadosG.totalItems > 0) {
+                    const info = dadosG.items[0].volumeInfo;
+                    titulo = info.title || titulo;
+                    autor = info.authors ? info.authors.join(", ") : autor;
+                }
+            }
+        } catch (e) {
+            statusEl.textContent = `Offline: ISBN ${isbn} salvo na memória do aparelho.`;
+        }
+
+        const numeroAcervo = String(livrosCatalogados.length + 1).padStart(4, '0');
+        livrosCatalogados.push({ numeroAcervo, isbn, titulo, autor });
+        
+        salvarNoAparelho();
+        renderizarTabela();
+
+        document.getElementById('isbnManual').value = "";
+        statusEl.textContent = `Salvo: ${titulo} (${isbn})`;
+    }
+
+    // 3. Renderizar Tabela (protegido contra XSS)
+    function renderizarTabela() {
+        const tbody = document.getElementById('listaLivros');
+        tbody.innerHTML = '';
+
+        // Mostra os mais recentes no topo
+        [...livrosCatalogados].reverse().forEach(l => {
+            const tr = document.createElement('tr');
+            [l.numeroAcervo, l.isbn, l.titulo, l.autor].forEach(texto => {
+                const td = document.createElement('td');
+                td.textContent = texto;
+                tr.appendChild(td);
+            });
+            tbody.appendChild(tr);
+        });
+
+        document.getElementById('contador').textContent = livrosCatalogados.length;
+    }
+
+    // 4. Limpar lista salva no aparelho
+    function limparLista() {
+        if (livrosCatalogados.length === 0) return;
+        if (confirm("Tem certeza que deseja apagar todos os livros salvos neste aparelho? Faça isso apenas após baixar a planilha CSV.")) {
+            livrosCatalogados = [];
+            ultimoCodigoLido = "";
+            localStorage.removeItem(CHAVE_STORAGE);
+            renderizarTabela();
+            document.getElementById('status').textContent = "Lista limpa.";
+        }
+    }
+
+    // 5. Exportar CSV escapando aspas duplas (RFC 4180) para não quebrar colunas
+    function exportarCSV() {
+        if (livrosCatalogados.length === 0) {
+            alert("Nenhum livro lido ainda!");
+            return;
+        }
+
+        let csv = "\uFEFFNumero_Acervo;ISBN;Titulo;Autor\n";
+        
+        livrosCatalogados.forEach(l => {
+            // No padrão CSV, aspas internas viram aspas duplas ("") e ponto-e-vírgula é protegido pelas aspas externas
+            const titSeguro = l.titulo.replace(/"/g, '""');
+            const autSeguro = l.autor.replace(/"/g, '""');
+            csv += `${l.numeroAcervo};"${l.isbn}";"${titSeguro}";"${autSeguro}"\n`;
+        });
+
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = "acervo_escaneado.csv";
+        link.click();
+    }
+</script>
+
+</body>
+</html>
